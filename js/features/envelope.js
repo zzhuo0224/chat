@@ -1,4 +1,5 @@
 let envelopeData = { outbox: [], inbox: [] }; 
+let _envelopeDataLoaded = false; // 只有loadEnvelopeData()成功跑完一次才会变true，saveEnvelopeData()靠这个判断能不能安全保存
 let currentEnvTab = 'outbox';
 let editingEnvId = null; 
 let editingEnvSection = null; 
@@ -6,6 +7,7 @@ let editingEnvSection = null;
 async function loadEnvelopeData() {
     const saved = await localforage.getItem(getStorageKey('envelopeData'));
     if (saved) envelopeData = saved;
+    _envelopeDataLoaded = true; // 不管读到的是真数据还是空的，这次读取本身没出错就算加载成功
     const oldPending = await localforage.getItem(getStorageKey('pending_envelope'));
     if (oldPending && envelopeData.outbox.length === 0) {
         envelopeData.outbox.push({
@@ -18,9 +20,16 @@ async function loadEnvelopeData() {
         await localforage.removeItem(getStorageKey('pending_envelope'));
         saveEnvelopeData();
     }
+    // 刚加载完信件数据，顺手刷新一下小红点——覆盖"上次会话就有未读信件，
+    // 这次重新打开app"的情况，不用等用户真的点开信箱才会算一次
+    if (typeof renderEnvelopeLists === 'function') { try { renderEnvelopeLists(); } catch(e) {} }
 }
 
 function saveEnvelopeData() {
+    if (!_envelopeDataLoaded) {
+        console.warn('[envelope] 本次会话还没有确认加载成功过信箱数据，为了避免覆盖历史记录，跳过这次保存');
+        return;
+    }
     localforage.setItem(getStorageKey('envelopeData'), envelopeData);
 }
 
@@ -55,35 +64,25 @@ async function checkEnvelopeStatus() {
     if (changed) {
         saveEnvelopeData();
         if (newReplyLetter) showEnvelopeReplyPopup(newReplyLetter);
+        if (typeof renderEnvelopeLists === 'function') { try { renderEnvelopeLists(); } catch(e) {} }
     }
 
-    // 梦角主动来信检查
-    await checkPartnerInitiatedLetter();
+    // 梦角主动来信检查已移至 moments.js 的共享触发器（_checkPartnerInitiatedAction）
 }
 
-async function checkPartnerInitiatedLetter() {
-    const COOLDOWN_MIN = 24 * 60 * 60 * 1000;
-    const COOLDOWN_MAX = 48 * 60 * 60 * 1000;
-    const PROB = 0.40;
-    const KEY = getStorageKey('partnerLetterNextTime');
-
-    const nextTimeRaw = await localforage.getItem(KEY);
-    const now = Date.now();
-
-    if (nextTimeRaw !== null && now < nextTimeRaw) return;
-
-    if (Math.random() >= PROB) {
-        // 未触发，设下次检查窗口（下次启动时重新随机）
-        const cooldown = COOLDOWN_MIN + Math.random() * (COOLDOWN_MAX - COOLDOWN_MIN);
-        await localforage.setItem(KEY, now + cooldown);
+// 生成梦角主动来信（由 moments.js 的共享触发器调用，不含冷却逻辑）
+window._generatePartnerLetter = function() {
+    // 字卡池是空的（一条有效字卡都没有），生成不出正常内容，会拼出一堆undefined——
+    // 这种情况下直接不发这封信，等用户配好字卡之后自然会恢复正常
+    const hasUsableReplies = Array.isArray(customReplies) && customReplies.some(function(r) { return typeof r === 'string' && r.trim(); });
+    if (!hasUsableReplies) {
+        console.warn('[envelope] 字卡池为空，跳过本次梦角主动来信');
         return;
     }
-
-    // 触发：生成梦角主动来信（与回信逻辑相同，从字卡池随机抽取）
     const content = generateEnvelopeReplyText();
-    const letterId = 'partner_' + Date.now() + '_' + Math.random().toString(36).substr(2, 4);
+    const now = Date.now();
     const inboxLetter = {
-        id: letterId,
+        id: 'partner_' + now + '_' + Math.random().toString(36).substr(2, 4),
         refId: null,
         originalContent: null,
         content,
@@ -93,13 +92,9 @@ async function checkPartnerInitiatedLetter() {
     };
     envelopeData.inbox.push(inboxLetter);
     saveEnvelopeData();
-
-    // 设冷却，下次最早 48~72 小时后再触发
-    const cooldown = COOLDOWN_MIN + Math.random() * (COOLDOWN_MAX - COOLDOWN_MIN);
-    await localforage.setItem(KEY, now + cooldown);
-
     showEnvelopeReplyPopup(inboxLetter);
-}
+    if (typeof renderEnvelopeLists === 'function') { try { renderEnvelopeLists(); } catch(e) {} }
+};
 
 function showEnvelopeReplyPopup(letter) {
     const existing = document.getElementById('envelope-reply-popup');
@@ -326,7 +321,7 @@ window.viewEnvLetter = function(section, id) {
     if (stampLabelEl) stampLabelEl.textContent = stampLabel;
     if (stampSubEl) stampSubEl.textContent = stampSub;
 
-    const dateObj = letter.timestamp ? new Date(letter.timestamp) : new Date();
+    const dateObj = new Date(letter.receivedTime || letter.sentTime || letter.timestamp || Date.now());
     const y = dateObj.getFullYear();
     const mo = String(dateObj.getMonth()+1).padStart(2,'0');
     const d = String(dateObj.getDate()).padStart(2,'0');
@@ -432,6 +427,7 @@ window.closeEnvViewModal = function() {
 };
 
 window.replyToEnvLetter = function() {
+    const letter = envelopeData.inbox.find(l => l.id === editingEnvId);
     hideModal(document.getElementById('envelope-view-modal'));
     const envelopeModal = document.getElementById('envelope-modal');
     showModal(envelopeModal);
@@ -447,6 +443,22 @@ window.replyToEnvLetter = function() {
         document.getElementById('env-compose-form').dataset.replyMode = 'true';
         const hint = document.getElementById('env-reply-time-info');
         if (hint) hint.textContent = '传递你的心意吧';
+
+        // 回复框上方带出梦角的原信，默认折叠，方便边看边回
+        const quoteCtx = document.getElementById('env-compose-quote-ctx');
+        if (quoteCtx && letter) {
+            const pName = (typeof settings !== 'undefined' && settings.partnerName) || '对方';
+            document.getElementById('env-compose-quote-label').textContent = pName + '的来信';
+            const quoteText = document.getElementById('env-compose-quote-text');
+            quoteText.textContent = letter.content;
+            quoteText.style.maxHeight = '80px';
+            const expandBtn = document.getElementById('env-compose-quote-expand');
+            expandBtn.textContent = '展开查看全文';
+            expandBtn.style.display = letter.content && letter.content.length > 120 ? 'block' : 'none';
+            quoteCtx.style.display = 'block';
+        } else if (quoteCtx) {
+            quoteCtx.style.display = 'none';
+        }
     }, 150);
 };
 
@@ -473,6 +485,8 @@ window.openNewEnvelopeForm = function() {
     document.getElementById('env-compose-form').dataset.replyMode = '';
     const hint = document.getElementById('env-reply-time-info');
     if (hint) hint.textContent = '对方将在 10-24 小时内回信（8-12 句话）';
+    const quoteCtx = document.getElementById('env-compose-quote-ctx');
+    if (quoteCtx) quoteCtx.style.display = 'none';
     document.getElementById('env-compose-form').style.display = 'block';
 };
 
